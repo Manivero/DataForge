@@ -1,0 +1,14 @@
+[package]
+name = "dataforge-workspace-service"
+description = "Workspace lifecycle, Session restore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "dataforge_workspace_service"
+
+[lints]
+workspace = true

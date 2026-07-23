@@ -1,0 +1,4 @@
+# docs/17_CODE_STANDARDS.md mandates rustfmt (§I.28.1) but does not specify
+# non-default style options. Defaults are kept deliberately rather than
+# inventing unstated style preferences (Master Prompt "Never guess").
+edition = "2021"

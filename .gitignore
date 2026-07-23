@@ -1,0 +1,20 @@
+# Rust
+/target/
+**/target/
+# Cargo.lock IS tracked (not ignored): reproducible-build verification is a
+# release gate (docs/08_PLATFORM_GOVERNANCE.md §5.2), so the resolved
+# dependency graph is pinned, not left to float per-checkout.
+
+# Node/TypeScript (ui/*, once populated)
+node_modules/
+dist/
+.vite/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Local scratch
+*.log

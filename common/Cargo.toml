@@ -1,0 +1,23 @@
+[package]
+name = "dataforge-common"
+description = "Cross-cutting value types with zero domain logic: typed instance/capability IDs, content digests, UTC timestamps. See docs/02_ARCHITECTURE.md §32."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "dataforge_common"
+
+[dependencies]
+uuid = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

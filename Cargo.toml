@@ -1,0 +1,114 @@
+[workspace]
+resolver = "2"
+members = [
+    "common",
+    "core/data-model",
+    "core/storage",
+    "core/command-log",
+    "infrastructure/event-bus",
+    "infrastructure/command-bus",
+    "infrastructure/logging",
+    "infrastructure/settings",
+    "infrastructure/diagnostics",
+    "engines/operation",
+    "engines/workflow",
+    "engines/execution",
+    "engines/viewer",
+    "engines/plugin",
+    "engines/ai",
+    "services/workflow-service",
+    "services/operation-service",
+    "services/execution-service",
+    "services/viewer-service",
+    "services/plugin-service",
+    "services/ai-service",
+    "services/project-service",
+    "services/workspace-service",
+    "services/marketplace-service",
+    "app/kernel",
+    "app/workspace-manager",
+    "app/project-system",
+    "plugin-sdk/api",
+    "plugin-sdk/conformance-tests",
+]
+# `ui/*` (framework, viewers, workflow-editor, panels) is TypeScript per
+# 02_ARCHITECTURE.md §1 Assumption 3 and is therefore not a Cargo member.
+# See ui/README.md.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+authors = ["DataForge Contributors"]
+repository = "https://example.invalid/dataforge"
+# License is an open business decision, not an engineering one — see
+# PROJECT_STATE.md "Open Decisions Awaiting the User".
+
+# ---------------------------------------------------------------------------
+# Shared dependency versions. Member crates pull these in via
+# `dep = { workspace = true }` so a version bump happens in exactly one place
+# (Vision Law 17, "One source of truth per fact").
+# ---------------------------------------------------------------------------
+[workspace.dependencies]
+# --- intra-workspace ---
+dataforge-common = { path = "common" }
+dataforge-data-model = { path = "core/data-model" }
+
+# --- foundational, dependency-free-ish primitives ---
+uuid = { version = "1", features = ["v7", "v5", "serde"] }
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+thiserror = "1"
+
+# --- serialization ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- async runtime (Storage/Engine/Service/Application layers only —
+#     Core Layer data-model itself stays sync per CORE-LAW-001..003) ---
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "macros", "time"] }
+async-trait = "0.1"
+futures = "0.3"
+
+# --- observability (17_CODE_STANDARDS.md §H.24) ---
+tracing = "0.1"
+
+# --- dev/test-only ---
+proptest = "1"
+criterion = "0.5"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_docs = "warn"
+unused_imports = "warn"
+
+[workspace.lints.clippy]
+# Forbidden-by-default-in-production patterns (17_CODE_STANDARDS.md §F.19.6).
+# NOTE: these are "deny", not "forbid", precisely so that a local
+# `#[allow(clippy::unwrap_used)]` inside a `#[cfg(test)] mod tests` block
+# (permitted by §F.19.4) can override them. See DECISION_LOG.md DECISION-003.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+wildcard_imports = "deny"
+
+# Performance-relevant, non-blocking.
+large_stack_arrays = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+
+# Style, non-blocking.
+too_many_lines = "warn"
+module_name_repetitions = "allow"
+
+# NOTE on an intentional omission: 17_CODE_STANDARDS.md §I.28.2's example
+# table also lists `missing_inline_in_public_items = "warn"`. That lint is
+# NOT enabled here — see DECISION_LOG.md DECISION-002 for why enabling it
+# would contradict the same document's §G.23.2 ("#[inline] SHOULD be applied
+# ... only after a benchmark justifies it").

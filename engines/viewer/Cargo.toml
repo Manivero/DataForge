@@ -1,0 +1,14 @@
+[package]
+name = "dataforge-viewer-engine"
+description = "Viewer trait, rendering/virtualization/selection-sync contracts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "dataforge_viewer_engine"
+
+[lints]
+workspace = true

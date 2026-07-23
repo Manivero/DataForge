@@ -1,0 +1,14 @@
+[package]
+name = "dataforge-ai-engine"
+description = "AIProvider abstraction, Context/Safety/Policy layers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "dataforge_ai_engine"
+
+[lints]
+workspace = true

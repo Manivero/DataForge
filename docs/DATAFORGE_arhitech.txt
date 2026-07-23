@@ -1,0 +1,25 @@
+DataForge/
+│
+├── docs/
+│   ├── 00_VISION.md                  // Миссия, идея, цели проекта
+│   ├── 01_PRODUCT_BIBLE.md           // Полная спецификация продукта
+│   ├── 02_ARCHITECTURE.md            // Архитектура системы
+│   ├── 03_UI_UX_GUIDE.md             // Все экраны и поведение интерфейса
+│   ├── 04_DESIGN_SYSTEM.md           // Цвета, компоненты, типографика
+│   ├── 05_CORE_ENGINE.md             // Ядро приложения
+│   ├── 06_OPERATION_ENGINE.md        // Движок операций
+│   ├── 07_WORKFLOW_ENGINE.md         // Graph/Pipeline движок
+│   ├── 08_PLUGIN_SDK.md              // SDK и система расширений
+│   ├── 09_EXTERNAL_TOOLS.md          // Интеграция с внешними программами
+│   ├── 10_AI_SYSTEM.md               // AI-модуль
+│   ├── 11_VIEWER_SYSTEM.md           // Все Viewer'ы
+│   ├── 12_PROJECT_SYSTEM.md          // Проекты, Workspace, Sessions
+│   ├── 13_FEATURE_CATALOG.md         // Каталог всех возможностей
+│   ├── 14_SECURITY.md                // Модель безопасности
+│   ├── 15_PERFORMANCE.md             // Производительность
+│   ├── 16_TESTING.md                 // Стратегия тестирования
+│   ├── 17_CODE_STANDARDS.md          // Стандарты кода
+│   ├── 18_DEVELOPMENT_GUIDE.md       // Правила развития проекта
+│   ├── 19_ROADMAP.md                 // План развития
+│   ├── 20_ADR/                       // Архитектурные решения
+│   └── 21_MASTER_PROMPT.md           // Инструкция для ИИ

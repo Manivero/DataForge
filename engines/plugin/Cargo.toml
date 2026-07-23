@@ -1,0 +1,14 @@
+[package]
+name = "dataforge-plugin-engine"
+description = "Plugin Host, WASM/WASI sandbox, Capability broker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "dataforge_plugin_engine"
+
+[lints]
+workspace = true
