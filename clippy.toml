@@ -1,4 +1,4 @@
-# See docs/17_CODE_STANDARDS.md §I.28.2.
 cognitive-complexity-threshold = 25
 too-many-arguments-threshold = 8
 max-include-file-size = 1_000_000
+disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]

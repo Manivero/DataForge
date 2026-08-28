@@ -101,3 +101,58 @@ actually resolving it, not by editing the priority down.
   it stays in the register as a process reminder.
 - **Target phase:** ongoing / every milestone.
 - **Interest:** low.
+
+---
+
+### TECH-DEBT-005: Directory `fsync` after rename is best-effort, not fail-closed
+- **Created:** Milestone 3
+- **Reason:** POSIX durability of `rename()` technically also requires
+  `fsync`ing the containing directory. `core/storage::io_util::fsync_dir_best_effort`
+  attempts this but swallows failure, since (a) the primary durability step
+  (file `sync_data()` + rename) already succeeded, and (b) this is
+  unverified on Windows (directories can't be opened as files the same way).
+- **Impact:** A crash in the narrow window after rename but before the
+  directory entry is durable could theoretically lose a just-published
+  file, on a platform where directory-fsync silently fails. Low likelihood
+  on ext4/XFS; unverified on Windows.
+- **Priority:** Medium. **Owner:** whoever does the Windows compatibility
+  pass. **Target phase:** Phase 1 (MVP) exit.
+
+---
+
+### TECH-DEBT-006: `ContentStore::stage` is buffer-based, not streaming
+- **Created:** Milestone 3
+- **Reason:** See `DECISION_LOG.md` DECISION-009.
+- **Impact:** Staging requires holding the whole blob in memory as `&[u8]`.
+  Fine for typical Operation outputs; conflicts with GOAL-008 once
+  something stages a multi-gigabyte result. The *read* path already
+  satisfies GOAL-008 via mmap — this debt is write-side only.
+- **Priority:** High before Operation Engine (Milestone 7) produces large
+  outputs. **Owner:** whoever implements Operation Engine streaming.
+  **Target phase:** Milestone 7.
+
+---
+
+### TECH-DEBT-007: One commit = one Document = one Snapshot
+- **Created:** Milestone 3
+- **Reason:** See `SnapshotRecord`'s module doc. Building atomic
+  multi-Document commits without a real multi-Document caller risked
+  guessing the wrong batching API.
+- **Impact:** CORE-INVARIANT-024 holds trivially today (every Snapshot has
+  exactly one Document), not because multi-Document atomicity was proven.
+- **Priority:** High before Project System (Milestone 6). **Removal
+  strategy:** change `commit` to accept `Vec<StagedDocument>` — the
+  temp-then-rename-then-log sequence generalizes directly.
+  **Target phase:** Milestone 6.
+
+---
+
+**Update to TECH-DEBT-001, Milestone 3:** partially narrowed, not resolved.
+`dataforge_storage::document_store` has a passing test confirming
+`serde_json::Value::Object` is BTreeMap-backed by default in this workspace
+(no `preserve_order` feature enabled anywhere), so JSON object key order is
+already deterministic, and struct field order is deterministic via serde
+derive regardless. The new workspace-wide `disallowed_types` clippy lint
+(bans `HashMap`/`HashSet`) closes the other realistic source of
+non-determinism with tooling, not just convention. Genuinely remaining:
+Unicode NFC normalization. Downgraded from High to Medium priority.

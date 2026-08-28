@@ -1,12 +1,29 @@
-//! `dataforge-storage` — Content-addressed storage: ContentStore/DocumentStore, atomic write-ahead commit, mmap read.
+//! `dataforge-storage` — content-addressed, write-ahead-committed storage.
 //!
-//! **Status: not yet implemented.** This crate is declared now so the
-//! workspace's dependency graph matches the target architecture
-//! (`docs/02_ARCHITECTURE.md` §32) from the start, per the Foundation
-//! milestone. See `docs/05_CORE_ENGINE.md §3-5, docs/02_ARCHITECTURE.md §21`.
+//! Implements the persistence half of `docs/05_CORE_ENGINE.md`: a
+//! [`ContentStore`] for immutable, deduplicating byte-blob storage, and a
+//! [`DocumentStore`] for schema-versioned, digest-verified, Snapshot-chained
+//! structured entities, committed through the full write-ahead protocol
+//! (`docs/05_CORE_ENGINE.md` §4 / `docs/08_PLATFORM_GOVERNANCE.md` §4.1).
 //!
-//! Planned for milestone **M003** — see `PROJECT_STATE.md` at the
-//! workspace root for current status and dependency order.
+//! # What's deliberately *not* here yet
+//! - Streaming `stage()` (TECH_DEBT.md TECH-DEBT-006).
+//! - Multi-Document atomic commits (TECH_DEBT.md TECH-DEBT-007).
+//! - Per-Project lineage isolation (Project System, Milestone 6).
 
 #![deny(dead_code)]
+#![warn(missing_docs)]
 #![warn(unused_imports)]
+
+mod byte_view;
+mod content_store;
+mod document_store;
+mod io_util;
+mod snapshot;
+
+pub use byte_view::{ByteRange, ByteView};
+pub use content_store::{ContentStore, DataSliceRef, LocalContentStore, StagedSlice};
+pub use document_store::{
+    CommitReceipt, DocumentStore, LocalDocumentStore, StagedDocument, VerifiedDocument,
+};
+pub use snapshot::SnapshotRecord;

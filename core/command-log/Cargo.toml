@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-command-log"
-description = "Append-only Command Log: intent, precondition, committed marker."
+description = "Append-only Command Log primitive: intent, precondition, committed marker, strictly monotonic gap-free sequencing. See docs/05_CORE_ENGINE.md §4/§7, docs/02_ARCHITECTURE.md §10."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,18 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_command_log"
+
+[dependencies]
+dataforge-common = { workspace = true }
+dataforge-data-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

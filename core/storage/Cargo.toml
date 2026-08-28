@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-storage"
-description = "Content-addressed storage: ContentStore/DocumentStore, atomic write-ahead commit, mmap read."
+description = "Content-addressed storage: ContentStore/DocumentStore, atomic write-ahead commit, mmap read. See docs/05_CORE_ENGINE.md §3-5, docs/02_ARCHITECTURE.md §21."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,21 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_storage"
+
+[dependencies]
+dataforge-common = { workspace = true }
+dataforge-data-model = { workspace = true }
+dataforge-command-log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+memmap2 = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

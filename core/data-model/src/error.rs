@@ -13,26 +13,18 @@
 //! └── InternalError         # stable bug id; no user payload
 //! ```
 //!
-//! Every variant is `#[non_exhaustive]`-friendly at the [`CoreError`] level
-//! (the enum itself is `#[non_exhaustive]`) so that adding a variant later
-//! is a MINOR, not a MAJOR, change (`docs/17_CODE_STANDARDS.md` §C.12.4).
+//! The nested payload types are `#[non_exhaustive]` structs, so each
+//! carries a `new(...)` constructor plus `with_*` builder methods —
+//! `#[non_exhaustive]` blocks struct-literal construction from outside this
+//! crate by design.
 //!
 //! # Redaction
-//! Per `docs/05_CORE_ENGINE.md` §6 and `docs/14_SECURITY.md` SEC-LAW-024:
-//! error messages, logs, and telemetry must never contain raw `DataSlice`
-//! bytes, secret values, or full user paths. Every `message`/`reason` field
-//! on the nested types below is a place a future implementer MUST redact
-//! before populating — this module cannot enforce that at the type level
-//! (a `String` can't prove it's redacted), so it is called out here
-//! explicitly at the one place every such field is defined.
+//! Per `docs/14_SECURITY.md` SEC-LAW-024: error messages must never contain
+//! raw `DataSlice` bytes, secret values, or full user paths.
 
 use uuid::Uuid;
 
 /// A stable, opaque identifier for an internal (non-user-actionable) bug.
-///
-/// Per CORE-LAW-009 ("typed errors with stable machine-readable codes"),
-/// this is what a user is told to include in a bug report — never a raw
-/// panic message or stack trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BugId(pub Uuid);
 
@@ -57,6 +49,40 @@ pub struct ValidationError {
     pub actual: Option<String>,
 }
 
+impl ValidationError {
+    /// Constructs a `ValidationError` with only the required `message`.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            field: None,
+            expected: None,
+            actual: None,
+        }
+    }
+
+    /// Sets the failing field (builder-style).
+    #[must_use]
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    /// Sets the expected value description (builder-style).
+    #[must_use]
+    pub fn with_expected(mut self, expected: impl Into<String>) -> Self {
+        self.expected = Some(expected.into());
+        self
+    }
+
+    /// Sets the actual value description (builder-style).
+    #[must_use]
+    pub fn with_actual(mut self, actual: impl Into<String>) -> Self {
+        self.actual = Some(actual.into());
+        self
+    }
+}
+
 /// Digest, signature, or parent-chain mismatch; corruption.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("integrity violation: {message}")]
@@ -72,8 +98,41 @@ pub struct IntegrityViolation {
     pub actual_digest: Option<String>,
 }
 
-/// Unsupported schema version or a missing dependency
-/// (`docs/08_PLATFORM_GOVERNANCE.md` §2.2 `NotReproducible`).
+impl IntegrityViolation {
+    /// Constructs an `IntegrityViolation` with only the required `message`.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            entity: None,
+            expected_digest: None,
+            actual_digest: None,
+        }
+    }
+
+    /// Sets the failing entity identifier (builder-style).
+    #[must_use]
+    pub fn with_entity(mut self, entity: impl Into<String>) -> Self {
+        self.entity = Some(entity.into());
+        self
+    }
+
+    /// Sets the expected digest (builder-style).
+    #[must_use]
+    pub fn with_expected_digest(mut self, digest: impl Into<String>) -> Self {
+        self.expected_digest = Some(digest.into());
+        self
+    }
+
+    /// Sets the actual digest found (builder-style).
+    #[must_use]
+    pub fn with_actual_digest(mut self, digest: impl Into<String>) -> Self {
+        self.actual_digest = Some(digest.into());
+        self
+    }
+}
+
+/// Unsupported schema version or a missing dependency.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("compatibility error: {message}")]
 #[non_exhaustive]
@@ -86,11 +145,28 @@ pub struct CompatibilityIssue {
     pub found_schema_version: Option<u32>,
 }
 
+impl CompatibilityIssue {
+    /// Constructs a `CompatibilityIssue` with only the required `message`.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            required_schema_version: None,
+            found_schema_version: None,
+        }
+    }
+
+    /// Sets the schema versions involved (builder-style).
+    #[must_use]
+    pub const fn with_versions(mut self, required: u32, found: u32) -> Self {
+        self.required_schema_version = Some(required);
+        self.found_schema_version = Some(found);
+        self
+    }
+}
+
 /// A typed I/O failure. Never carries a raw OS path or a `std::io::Error`
-/// directly (`docs/05_CORE_ENGINE.md` §6: "no raw path/secret leakage") —
-/// the Storage Layer (Milestone 3) is responsible for converting an
-/// underlying `std::io::Error` into one of these redacted variants at its
-/// boundary, not for propagating it as-is.
+/// directly.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -112,8 +188,7 @@ pub enum StorageError {
     /// Any other typed I/O failure not covered above.
     #[error("storage I/O failure: {reason}")]
     Io {
-        /// Redacted description — MUST NOT embed a raw OS path or
-        /// the platform's raw error text if that text could contain one.
+        /// Redacted description.
         reason: String,
     },
 }
@@ -129,12 +204,18 @@ pub struct Conflict {
     pub actual_parent: Option<String>,
 }
 
+impl Conflict {
+    /// Constructs a `Conflict` from the two parent references being compared.
+    #[must_use]
+    pub const fn new(expected_parent: Option<String>, actual_parent: Option<String>) -> Self {
+        Self {
+            expected_parent,
+            actual_parent,
+        }
+    }
+}
+
 /// The Core Layer's root error type.
-///
-/// See the module-level docs for the normative shape
-/// (`docs/05_CORE_ENGINE.md` §6). Marked `#[non_exhaustive]` so that adding
-/// a variant is a MINOR, not a MAJOR, change
-/// (`docs/17_CODE_STANDARDS.md` §C.12.4).
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum CoreError {
@@ -153,13 +234,10 @@ pub enum CoreError {
     /// See [`Conflict`].
     #[error(transparent)]
     Conflict(#[from] Conflict),
-    /// The operation was cancelled cooperatively
-    /// (`docs/05_CORE_ENGINE.md` CORE-INVARIANT-017: cancellation never
-    /// publishes partial output as complete).
+    /// The operation was cancelled cooperatively.
     #[error("cancelled")]
     Cancelled,
-    /// An internal invariant was violated. Carries only a [`BugId`] — no
-    /// user payload, per CORE-LAW-009 / `docs/05_CORE_ENGINE.md` §6.
+    /// An internal invariant was violated. Carries only a [`BugId`].
     #[error("internal error (bug {bug_id})")]
     Internal {
         /// Stable, reportable identifier. Not derived from any user content.
@@ -167,10 +245,6 @@ pub enum CoreError {
     },
 }
 
-// Compile-time proof that CoreError satisfies the error-type contract
-// required everywhere in this workspace (docs/17_CODE_STANDARDS.md
-// CODE-INV-009: "Every error type implements
-// std::error::Error + Send + Sync + 'static").
 #[allow(dead_code)]
 fn _assert_core_error_is_a_conforming_error_type() {
     fn assert_impl<T: std::error::Error + Send + Sync + 'static>() {}
@@ -189,48 +263,25 @@ mod tests {
 
     #[test]
     fn nested_errors_convert_via_from() {
-        let err: CoreError = ValidationError {
-            message: "bad size".into(),
-            field: Some("len".into()),
-            expected: Some("<= 1024".into()),
-            actual: Some("2048".into()),
-        }
-        .into();
+        let err: CoreError = ValidationError::new("bad size")
+            .with_field("len")
+            .with_expected("<= 1024")
+            .with_actual("2048")
+            .into();
         assert!(matches!(err, CoreError::Validation(_)));
     }
 
     #[test]
     fn display_never_panics_and_is_non_empty() {
         let cases: Vec<CoreError> = vec![
-            ValidationError {
-                message: "m".into(),
-                field: None,
-                expected: None,
-                actual: None,
-            }
-            .into(),
-            IntegrityViolation {
-                message: "m".into(),
-                entity: None,
-                expected_digest: None,
-                actual_digest: None,
-            }
-            .into(),
-            CompatibilityIssue {
-                message: "m".into(),
-                required_schema_version: Some(2),
-                found_schema_version: Some(1),
-            }
-            .into(),
+            ValidationError::new("m").into(),
+            IntegrityViolation::new("m").into(),
+            CompatibilityIssue::new("m").with_versions(2, 1).into(),
             StorageError::NotFound {
                 resource: "doc-1".into(),
             }
             .into(),
-            Conflict {
-                expected_parent: Some("a".into()),
-                actual_parent: Some("b".into()),
-            }
-            .into(),
+            Conflict::new(Some("a".into()), Some("b".into())).into(),
             CoreError::Cancelled,
             CoreError::Internal {
                 bug_id: BugId(Uuid::nil()),
@@ -239,5 +290,17 @@ mod tests {
         for case in cases {
             assert!(!case.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn constructors_produce_working_builders() {
+        let v = ValidationError::new("x")
+            .with_field("f")
+            .with_expected("e")
+            .with_actual("a");
+        assert_eq!(v.field.as_deref(), Some("f"));
+        let c = CompatibilityIssue::new("x").with_versions(3, 2);
+        assert_eq!(c.required_schema_version, Some(3));
+        assert_eq!(c.found_schema_version, Some(2));
     }
 }

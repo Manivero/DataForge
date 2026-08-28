@@ -1,12 +1,18 @@
-//! `dataforge-command-log` — Append-only Command Log: intent, precondition, committed marker.
+//! `dataforge-command-log` — the append-only, two-phase Command Log
+//! primitive.
 //!
-//! **Status: not yet implemented.** This crate is declared now so the
-//! workspace's dependency graph matches the target architecture
-//! (`docs/02_ARCHITECTURE.md` §32) from the start, per the Foundation
-//! milestone. See `docs/05_CORE_ENGINE.md §7, docs/02_ARCHITECTURE.md §10`.
-//!
-//! Planned for milestone **M004** — see `PROJECT_STATE.md` at the
-//! workspace root for current status and dependency order.
+//! Implements the low-level durability mechanism behind
+//! `docs/05_CORE_ENGINE.md` §4 step 4 and `docs/08_PLATFORM_GOVERNANCE.md`
+//! §4.1. Deliberately domain-agnostic — `CommandLogEntry::intent` is opaque
+//! JSON; the richer `CommandIntent` taxonomy from `docs/12_PROJECT_SYSTEM.md`
+//! §6.1 is layered on top by the Application Layer (Milestone 6).
 
 #![deny(dead_code)]
+#![warn(missing_docs)]
 #![warn(unused_imports)]
+
+mod entry;
+mod file_log;
+
+pub use entry::CommandLogEntry;
+pub use file_log::{CommandLog, FileCommandLog};
