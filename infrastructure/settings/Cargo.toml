@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-settings"
-description = "Settings System: Default < Global < Workspace scope resolution."
+description = "Settings System: Default < Global < Workspace scope resolution. See docs/02_ARCHITECTURE.md §22."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,11 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_settings"
+
+[dependencies]
+dataforge-data-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -13,6 +13,15 @@ set -euo pipefail
 
 RUST_VERSION="1.85"
 
+# This sandbox's base image ships a NodeSource apt source that is not in
+# this project's network allow-list (deb.nodesource.com) and returns a hard
+# 403 on `apt-get update`, aborting the whole update before it reaches the
+# Ubuntu mirrors this script actually needs. Disabling it here is
+# idempotent and harmless on a machine that doesn't have it.
+if [ -f /etc/apt/sources.list.d/nodesource.sources ]; then
+    mv /etc/apt/sources.list.d/nodesource.sources /etc/apt/sources.list.d/nodesource.sources.disabled
+fi
+
 apt-get update -qq
 apt-get install -y -qq "rust-${RUST_VERSION}-all"
 

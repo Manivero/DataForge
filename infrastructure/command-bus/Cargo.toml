@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-command-bus"
-description = "Single point of passage for every user action; Undo/Redo; Command Log integration."
+description = "Single point of passage for user actions: dispatch to a registered handler, Undo/Redo, unconditional Command Log audit trail. See docs/02_ARCHITECTURE.md §10."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,18 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_command_bus"
+
+[dependencies]
+dataforge-common = { workspace = true }
+dataforge-data-model = { workspace = true }
+dataforge-command-log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

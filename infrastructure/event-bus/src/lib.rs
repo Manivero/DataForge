@@ -1,12 +1,19 @@
-//! `dataforge-event-bus` — Decentralized pub/sub for DomainEvent/DiagnosticEvent/SecurityEvent.
+//! `dataforge-event-bus` -- decentralized pub/sub for facts that happened
+//! elsewhere in the system.
 //!
-//! **Status: not yet implemented.** This crate is declared now so the
-//! workspace's dependency graph matches the target architecture
-//! (`docs/02_ARCHITECTURE.md` §32) from the start, per the Foundation
-//! milestone. See `docs/02_ARCHITECTURE.md §9`.
+//! Implements `docs/02_ARCHITECTURE.md` §9: three event categories
+//! (`DomainEvent`, `SecurityEvent`, `DiagnosticEvent`), each with its
+//! mandated backpressure policy, over a generic `EventBus` engine.
 //!
-//! Planned for milestone **M005** — see `PROJECT_STATE.md` at the
-//! workspace root for current status and dependency order.
+//! Per `docs/02_ARCHITECTURE.md` PRINCIPLE-008, this crate (Infrastructure)
+//! depends on no more than the Core Layer (`dataforge-common`).
 
 #![deny(dead_code)]
+#![warn(missing_docs)]
 #![warn(unused_imports)]
+
+mod bus;
+mod events;
+
+pub use bus::{BackpressurePolicy, EventBus, EventSubscription};
+pub use events::{DiagnosticEvent, DomainEvent, SecurityEvent};

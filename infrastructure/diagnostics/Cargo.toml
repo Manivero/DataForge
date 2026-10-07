@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-diagnostics"
-description = "Health checks, performance/memory profiling, crash dumps (no user content)."
+description = "Health checks, performance/memory profiling, crash dumps (no user content). See docs/02_ARCHITECTURE.md §24."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,13 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_diagnostics"
+
+[dependencies]
+dataforge-common = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true
