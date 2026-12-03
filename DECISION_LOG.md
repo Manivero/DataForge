@@ -379,3 +379,366 @@ indexing strategy — is explicitly reserved as `docs/20_ADR/` ADR-001 per
   edit). Symmetric with DECISION-013's general lesson: enforce an invariant
   at the point that actually matters, not only at the one call path this
   crate happens to control end-to-end.
+
+---
+
+### DECISION-015: Diagnostics is a generic mechanism (no concrete checks/metric names); process-global state is exercised by exactly one test function
+- **Milestone:** M005 Infrastructure (Diagnostics)
+- **Context:** `docs/02_ARCHITECTURE.md` §24 lists concrete diagnostics —
+  Engine heartbeats, Plugin Host Process IPC pings, Storage checksum scans,
+  named metrics like active `DataSlice` count and Operation latency
+  percentiles — but every component that would own and report those
+  (Engine Layer, Plugin Engine, Core Engine's live instrumentation) is a
+  stub or future milestone. Hard-coding specific checks or metric names
+  now would mean guessing at what each of those subsystems will want to
+  report, before any of them exist.
+- **Decision:** `dataforge-diagnostics` provides the *mechanism* only:
+  `HealthRegistry` (register `HealthCheck` trait objects by name, run all,
+  aggregate to a worst-case `HealthStatus`), `MetricsRegistry`
+  (get-or-create named `Counter`/`Gauge`/`LatencyRecorder`, point-in-time
+  `MetricsSnapshot`), and `CrashReport`/`install_panic_hook` (a redacted
+  panic snapshot plus an explicit, caller-invoked hook installer). No
+  specific check, metric name, or panic-handling policy is baked in. This
+  is the same pattern `dataforge-command-bus` (`CommandHandler`) and
+  `dataforge-settings` (`SettingDeclaration`) already follow.
+- **Reason:** Each subsystem registers its own checks/metrics when it
+  exists, in terms of its own real internals — rather than this crate
+  guessing, and later having to be corrected.
+- **Trade-offs:** `HealthRegistry::check_all` runs checks sequentially
+  (concurrent execution would pull in a futures-combinator dependency with
+  no caller yet needing it); `LatencyRecorder` computes percentiles by
+  sorting retained samples on query rather than maintaining a streaming
+  sketch (correct and simple at current volumes; a t-digest swap would not
+  change the public API). Metrics use `std::sync` (not Tokio) so recording
+  never needs an async runtime — same reasoning as DECISION-013's logging
+  writer thread. A poisoned `RwLock` is recovered via
+  `PoisonError::into_inner` rather than panicking: the guarded data
+  (a `BTreeMap`, a `VecDeque`) is never left half-mutated by the short
+  critical sections here.
+- **Testing learning (applies workspace-wide):** `std::panic::set_hook`
+  is process-global with no per-thread scoping — the same class of hazard
+  as `tracing`'s one-per-process global subscriber (DECISION-013's
+  `init()` test). Mitigation, applied here: exactly **one** test function
+  in the crate touches the global hook, exercises every scenario
+  sequentially inside itself, and restores the previous hook before
+  returning — rather than several tests each installing/restoring it,
+  which would race under cargo's default parallel test execution. An
+  earlier draft of this crate's crash tests did exactly the wrong thing
+  (two hook-manipulating tests, one of whose doc comments simultaneously
+  claimed to be "the only" such test) and was caught and merged into one
+  before it ever ran. Any future crate that must test process-global state
+  (signal handlers, global allocators, env vars, `tracing` default
+  dispatch) should follow the same rule.
+- **Affected subsystems:** `infrastructure/diagnostics` only.
+
+---
+
+### DECISION-016: Multi-Document atomic commits via `commit_snapshot` with structural sharing; `kind` renamed to `snapshot_committed` with legacy replay
+- **Milestone:** M006a (Core Layer extension; resolves TECH-DEBT-007)
+- **Context:** A Project is several Documents (manifest, workflows,
+  annotations, ...). `docs/05_CORE_ENGINE.md` CORE-INVARIANT-001/024 require
+  a Snapshot to reference a consistent set of Documents, committed
+  all-or-nothing. The Milestone-3 `commit` took exactly one
+  `StagedDocument`, so the invariant held only trivially. Separately, the
+  trait offered no way to *read* a Snapshot at all, so a caller could not
+  enumerate what a Snapshot contained.
+- **Decision:**
+  1. Add `DocumentStore::commit_snapshot(SnapshotContents, expected_parent)`.
+     `SnapshotContents` = `new_documents` (staged, minted fresh ids) +
+     `carried_over` (existing `DocumentId`s kept unchanged). Carry-over is
+     the point: editing one Document of a Project must not re-commit and
+     re-identify every other Document — Snapshots share unchanged Documents
+     structurally, like Git trees share unchanged blobs.
+  2. Add `DocumentStore::read_snapshot(SnapshotId) -> SnapshotRecord`
+     (NotFound for unknown ids; Integrity for unparseable records or a
+     record stored under the wrong id).
+  3. Keep `commit(draft, parent)` and the normative `CommitReceipt`
+     (`Copy`, exactly the §3 shape) **unchanged**; `commit` becomes a thin
+     wrapper over `commit_snapshot`, so there is still exactly one durable
+     commit path. The new ids come back in a separate `SnapshotCommit
+     { receipt, new_document_ids }` rather than bloating `CommitReceipt`.
+  4. Ordering inside a Snapshot's `document_ids`: carried-over first (in the
+     order given), then new (in the order given) — specified and tested.
+  5. Write order: validate (pure) → HEAD lock + conflict check → verify
+     carried-over Documents exist → write every new Document → write the
+     Snapshot record → Command Log prepare → committed marker → advance
+     in-memory HEAD. Anything before the marker leaves at most unreferenced
+     orphan files; HEAD is rebuilt from committed log entries only, so
+     orphans are invisible even across restart.
+  6. Command Log `kind` for new entries is `snapshot_committed` (the unit of
+     atomicity is the Snapshot; the per-entry `document_ids`/`carried_over`
+     arrays replace the singular `document_id`). `reconstruct_head` accepts
+     **both** `snapshot_committed` and the legacy `document_committed`, so a
+     log written by any earlier version still replays (CORE-LAW-016) — tested
+     with a hand-written legacy entry.
+- **Reason:** Smallest change that makes the Core invariant real and gives
+  Project System what it needs, while leaving every existing caller and test
+  untouched (all 17 pre-existing storage tests pass unmodified).
+- **Alternatives considered:** (a) `commit(Vec<StagedDocument>)` — rejected:
+  no carry-over, so every save re-identifies every Document, breaking any
+  cross-Document reference by id. (b) Adding `document_ids` to
+  `CommitReceipt` — rejected: breaks `Copy` and the documented normative
+  shape. (c) Requiring `carried_over` to be members of the *parent*
+  Snapshot — rejected: needs a parent read on every commit and forbids
+  legitimate branch/merge shapes; existence is the real consistency
+  requirement.
+- **Trade-offs:** Carry-over is checked for *existence*, not digest —
+  digest verification stays on `read` (and any future `verify_snapshot`
+  the Project layer calls). N new Documents cost N fsyncs (see
+  TECH-DEBT-007's "left over" note).
+- **Verification:** failure injected at Command Log `prepare` and at the
+  `committed` marker; validation rejections proven side-effect-free by file
+  counts; two mutation checks confirmed to be caught.
+- **Affected subsystems:** `core/storage`. New public items:
+  `SnapshotContents`, `SnapshotCommit`, `DocumentStore::{commit_snapshot,
+  read_snapshot}`.
+
+---
+
+### DECISION-017: M006 follows `02_ARCHITECTURE.md`'s Application → Service → Core layering and is split into four sub-milestones
+- **Milestone:** M006 planning
+- **Context — a documentation discrepancy.** `docs/02_ARCHITECTURE.md` §5
+  limits the Application Layer's allowed dependencies to *Service Layer +
+  Infrastructure*, and its §4 diagram and §8 table route
+  `Project System → ProjectService → Core` and
+  `Workspace Manager → WorkspaceService → Core`. But
+  `docs/12_PROJECT_SYSTEM.md` §3.1 draws `Project System → Storage API`
+  directly and §3.3 calls `ProjectManager` an "Application Layer над Core
+  §3". Taken literally the two cannot both hold: an Application crate
+  depending on `dataforge-storage` directly violates §5.
+- **Decision:** `docs/02_ARCHITECTURE.md` wins (it outranks `12` in
+  `08_PLATFORM_GOVERNANCE.md` §1.1's authority order). Therefore:
+  - Bundle lifecycle logic (manifest, create/open/validate/save/snapshot/
+    close, integrity checking) lives in `services/project-service`, built
+    over Core's `DocumentStore`/`CommandLog`.
+  - Workspace manifest and Session/Workspace-State persistence live in
+    `services/workspace-service`, likewise over Core.
+  - The Application Layer (`app/project-system`, `app/workspace-manager`,
+    `app/kernel`) *orchestrates* — which Projects are open in which
+    Workspace, Session checkpoint cadence, bootstrap/shutdown order, crash
+    detection — and depends only on Services and Infrastructure.
+  This also gives each layer a coherent job rather than an empty pass-through.
+- **Sub-milestones** (each independently verifiable and checkpointed;
+  "Complexity Control — split large tasks"): **M006a** Core multi-Document
+  commits (done, DECISION-016); **M006b** ProjectService; **M006c**
+  WorkspaceService; **M006d** Application layer + Kernel, including a
+  mechanical **architecture-boundary test** (dependency-direction check over
+  `cargo metadata`, `docs/16_TESTING.md` / NFR-010) so the layering rule
+  stops being a convention.
+- **Alternatives considered:** put the logic in the Application crates
+  directly over Core (follows `12`'s diagram; simpler; rejected because it
+  violates the higher-authority `02` §5 and would leave the Service crates
+  as permanent empty shells).
+- **Needs the user's eye:** `docs/12_PROJECT_SYSTEM.md` §3.1/§3.3 should be
+  amended to match `02` §4/§8 (smallest correction: redraw `Project System →
+  ProjectService → Storage API` and say "Application Layer over Service
+  Layer"). The spec files in `docs/` are the user's source of truth, so they
+  have **not** been edited here.
+- **Affected subsystems:** `services/project-service`,
+  `services/workspace-service`, `app/*` (all currently stubs).
+
+---
+
+### DECISION-018: Project manifest is an identity-only entity; the Snapshot is the entity list
+
+- **Milestone:** M006b (`services/project-service`)
+- **Context:** `docs/12_PROJECT_SYSTEM.md` §0/§3.2 defines `manifest.document`
+  as the Bundle's root Document carrying `id`, `schema_version`,
+  `portability_class` **and an entity list**, and §3.3 sketches a
+  `ProjectManager` (`open(id)`, `save`, `create_snapshot`, `recover`,
+  `validate`, `close`, `import`, `export`). Building it on the Core surfaced
+  a structural problem with the entity list: it would hold the `DocumentId`s
+  of the entities, but those ids are **minted inside `commit_snapshot`** — a
+  manifest cannot name ids that the very commit containing it is about to
+  create. It would also duplicate a fact the Snapshot already owns: the
+  Snapshot's membership list *is* the set of Documents that make up the
+  Project (Vision Law 17, one source of truth per fact).
+- **Decision:**
+  1. The manifest is an ordinary entity of reserved kind `project-manifest`
+     (id `root`) in every Snapshot, carried over unchanged, holding **identity
+     only**: `format`, `project_id` (UUIDv7), `portability_class`,
+     `created_at`. Its Document envelope supplies `schema_version`
+     (PRJ-INVARIANT-008). Strict `deny_unknown_fields`; a newer schema
+     version is refused with a `Compatibility` error (PRJ-LAW-029).
+  2. Every Project Document wraps its payload in `{kind, entity_id, data}`.
+     The entity index (`EntityKey → DocumentId`) is **derived from the HEAD
+     Snapshot at open and never persisted**. `Project::save(Vec<EntityChange>)`
+     maps a batch to one `commit_snapshot` (unchanged entities carried over),
+     updating in-memory state only after the commit is durable.
+  3. Integrity at open (PRJ-LAW-043/045): every referenced Document is read
+     and digest-verified. Entity-level problems (missing / corrupt / not an
+     envelope / ambiguous duplicate claim) → the Project opens **read-only**
+     with an `IntegrityReport`, `save` fails closed, healthy entities remain
+     readable. Problems that make the Project's identity unknowable (no or
+     several manifests, unreadable manifest, newer schema, unreadable HEAD
+     Snapshot record) → hard error. Transient failures (I/O, permissions) abort
+     the open rather than being misreported as corruption. A corrupt
+     Document is recognised via both `CoreError::Integrity` and
+     `StorageError::Corrupt` (the Core emits either).
+  4. API deviations from `12` §3.3, each deliberate:
+     `open`/`create` take a **bundle path**, not a `ProjectId` — resolving id →
+     location is a Workspace concern and `02` §20 says the Workspace stores
+     *paths*; `recover` is **subsumed by `open`** (the Core already rebuilds
+     HEAD by replaying only committed Command Log entries; `open` then verifies
+     the result) until something recovery-specific needs reporting;
+     `close` is **omitted** (`Drop`; every save is durable on return);
+     `import`/`export` are **deferred** (archive format undecided).
+  5. `ProjectId` is defined in `project-service`, not `dataforge-data-model`:
+     `data-model` holds *Core Layer* entity ids, `02` §42 gives `Project` to the
+     Project System, and nothing below the Service layer needs it.
+  6. `ProjectService` is a concrete struct, not a trait — one implementation
+     today (CODE-ANTI-019 premature abstraction); extract when a second impl
+     or double is actually needed.
+  7. Lifecycle safety: `create` refuses any non-empty directory and never
+     clobbers an existing Project; a *failed* create removes what it made so a
+     retry is not blocked; `open` requires `history/command.log` to already
+     exist, because `FileCommandLog::open` creates a missing log and would
+     otherwise silently turn an arbitrary directory into a Bundle.
+- **Reason:** One owner per fact; no manifest/Snapshot divergence to
+  reconcile; fail-closed integrity with an explanation (UX-005) instead of an
+  opaque refusal; the Core's atomic multi-Document commit (DECISION-016) used
+  as designed.
+- **Tradeoffs:** `open` is O(documents) — every Document is read and verified
+  (TECH-DEBT-008). The index is derived, so there is no cheap "open by reading
+  one manifest" path yet. Deviating from `12`'s literal text means `12` should
+  be amended (below).
+- **Alternatives Considered:** (a) manifest lists entity `DocumentId`s —
+  needs caller-supplied ids (changes the Core's minting rule) or a two-phase
+  commit (non-atomic, a crash between phases leaves a stale manifest);
+  (b) manifest lists entity *content digests* — computable before commit, but
+  forces this crate to replicate the Core's canonicalisation (diverges the
+  moment TECH-DEBT-001 NFC normalisation lands) unless the Core exposes a
+  helper; (c) a fixed-name `manifest.document` file outside the store — a
+  second envelope/digest implementation beside the Core's.
+- **Affected Subsystems:** project-service (new). Downstream: Workflow Engine
+  will `Put{kind:"workflow"}`; Kernel (M006d) must hold **one `Project` handle
+  per Bundle** (TECH-DEBT-009).
+- **Verification:** 43 tests, including every `open` failure branch, atomicity
+  of rejected batches (file-count proof of no side effects), fault injection
+  at prepare and at commit marker, failed-create cleanup. 11 injected
+  mutants (state updated before commit; touched entities carried over;
+  read-only guard removed; bundle-marker check removed; cleanup removed;
+  corruption treated as fatal; identity check removed; manifest mutable;
+  duplicate keys accepted; newer schema accepted; duplicates not withheld) —
+  all killed.
+- **Needs the user's eye:** `docs/12` §0/§3.2/§3.3 should be amended to match
+  (manifest = identity only; Snapshot = entity list; open by path; `recover`
+  folded into `open`). Not edited unilaterally — same handling as DECISION-017.
+
+---
+
+### DECISION-019: Document file format and durable write become one public Core module (`sealed`)
+
+- **Milestone:** M006c (Core extension, found while designing WorkspaceService)
+- **Context:** A Workspace State Document is "itself a Document"
+  (`12 §0`): a mutable, fixed-name, self-validating file that must be published
+  atomically. The Core already knew how — but only privately, inside
+  `LocalDocumentStore` (`DocumentEnvelope`, `write_atomically`,
+  `read_envelope`). A service needing the same thing could copy ~60 lines of
+  *durability-critical* code (fsync, rename, digest), after which a fix such as
+  TECH-DEBT-005 (directory fsync) would land in one copy and silently miss the
+  other.
+- **Decision:** Extract into `dataforge_storage::sealed` — `SealedFile`
+  (`seal` / `to_bytes` / `from_bytes` / `verify`), `read_file`, `write_file`,
+  `write_atomically` — and make `LocalDocumentStore` delegate to it (one
+  implementation of "self-validating Document file" and one of "publish
+  atomically or not at all", CORE-INVARIANT-018). `content_store`'s blob
+  publish path is a different flow (staging area) and is left alone.
+  **No format change:** the on-disk bytes were captured from the *pre-extraction*
+  implementation (157 bytes, digest `595eddc6…`) and are pinned as a golden test;
+  all 29 pre-existing Core tests pass unchanged (CORE-LAW-016/025).
+- **Deliberate behavior change:** `write_atomically` now removes its temp file
+  when a write or rename fails (best-effort). Before, a failure leaked it —
+  invisible and rare for Documents, but Workspace checkpoints are frequent, so
+  a full disk would have left one partial file *per failed checkpoint*, making
+  the disk-full condition worse.
+- **Details worth knowing:** `verify(entity)` attaches the entity and both
+  digests as structured fields on `IntegrityViolation` (its `Display` shows only
+  the redacted message — assert on the fields, not the string). `read_file`'s
+  `NotFound` names only the file name, never the directory.
+- **Tradeoffs:** The Core's public surface grew, which is a compatibility
+  commitment (CORE-LAW-025) — accepted because the alternative was duplicating
+  the very code that must never diverge.
+- **Verification:** 8 new tests; 5 injected mutants (no temp cleanup; verify
+  disabled; path leaked in `NotFound`; digest over different bytes; non-atomic
+  copy instead of rename) all killed.
+- **Affected Subsystems:** `core/storage` (refactor, extended); consumed by
+  `services/workspace-service`.
+
+---
+
+### DECISION-020: Workspace state is a sealed manifest plus independently checkpointed opaque sections
+
+- **Milestone:** M006c (`services/workspace-service`)
+- **Context:** `02 §20` / `12 §3.2, §4.4`: a Workspace stores paths to Projects,
+  restorable Session state, and (`02 §39`) a marker from which a crashed
+  previous run is detected. `12 §4.4` types that state as `windows`,
+  `layout_presets`, tabs, scroll positions, …; but the UI Layer does not exist,
+  `PRJ-LAW-018` keeps transient UI state out of domain data, and `PRJ-LAW-038`
+  / `PRJ-ANTI-040` forbid rewriting the whole state at each checkpoint.
+- **Decision:**
+  1. **Manifest** (`.dataforge/workspace.manifest`, sealed): `workspace_id`
+     (UUIDv7), `created_at`, project list, shutdown marker. Strict
+     (`deny_unknown_fields`); newer schema → `Compatibility`; written only
+     through `sealed`.
+  2. **Sections**: UI state is opaque, named, versioned by its writer, one sealed
+     file each under `.dataforge/sessions/`. A checkpoint rewrites only that
+     section (satisfies PRJ-LAW-038 with no journal or compaction). Checkpoints
+     of *different* sections are not atomic together — interface state is
+     advisory; documented.
+  3. **`ProjectRef`**: validated canonical `/`-separated relative path (leading
+     `..` run only; non-portable characters rejected; `serde(try_from)` so
+     deserialization validates). An absolute path *inside* the root is
+     relativized; outside the root it must be given relative, so leaving the
+     root is always an explicit choice. Nothing absolute is ever persisted
+     (PRJ-LAW-011/026).
+  4. **Crash detection**: `open` records `InProgress{session}`; `close` records
+     `Clean`; finding `InProgress` at open ⇒ `PreviousSession::Crashed{…}`.
+     **Dropping a `Workspace` without `close` is an unclean shutdown by design.**
+     Session ids are UUIDv7 (PRJ-LAW-028).
+  5. **Asymmetric failure policy:** manifest problems are hard errors (identity
+     and project list untrusted); *section* problems never block opening — they
+     are reported as `RestoreIssue::{SectionCorrupt, SectionUnreadable,
+     SessionStateUnavailable}`. Only regular files are considered sections;
+     symlinks in the sessions directory are never followed. A refused open never
+     rewrites the manifest (it may belong to a newer build).
+  6. **Lifecycle safety:** `create` is atomic-exclusive (`create_dir` on
+     `.dataforge`, so two simultaneous creates cannot both win), works in a
+     populated directory (a Workspace is a folder the user already works in —
+     unlike a Project Bundle), and a failed create removes only what it made.
+     In-memory state is updated only after the durable write succeeds.
+  7. **Deviations from `12`:** typed `WorkspaceStateDocument` fields →
+     opaque sections owned by the UI layer; `open_projects` → the manifest's
+     project list; `sessions/` holds one file per *section* (not a per-session
+     history); no `cache/` directory yet. The crate does **not** depend on
+     `project-service` (no Service→Service edge); opening Projects is
+     composed by the Application layer.
+  8. **Not here (M006d):** persisting the Workspace-scoped *settings layer*.
+     Settings are configuration, not transient UI state, so they must **not**
+     live in `sessions/` (which can be discarded without harm) — a separate file,
+     decided when the Kernel wires it.
+- **Reason:** Keeps the mechanism generic (as for Settings, Diagnostics,
+  ProjectService) until owners exist; makes damage local (one section) and
+  checkpoints cheap; makes crash detection a property of the persisted state
+  rather than of a running process.
+- **Alternatives Considered:** one state Document rewritten per checkpoint
+  (violates PRJ-ANTI-040); an append-only checkpoint journal with compaction
+  (torn-tail handling, replay, compaction — all for state that is advisory);
+  reusing the domain `CommandLog` for UI checkpoints (violates PRJ-ANTI-026,
+  and its entries carry a domain `SnapshotId`); typed UI fields now (the types
+  would be invented before the UI exists).
+- **Verification:** 51 tests + 1 doctest; 15 injected mutants, all killed.
+  Verification itself found three real problems, all fixed rather than
+  footnoted: (a) a stray *directory* in the sessions folder made `open` refuse the
+  whole Workspace — contradicting the stated principle, so the *code* changed;
+  (b) a "tampered manifest" test failed for the wrong reason (a structural
+  error, not the digest) and let a digest-check-removal mutant survive — the
+  tamper is now structurally valid so only the digest can catch it;
+  (c) the "unreadable section" test is **vacuous when run as root** (this sandbox
+  is uid 0, so mode-000 files remain readable) — the policy is therefore also
+  tested deterministically through the pure `issue_for` function, and the
+  chmod-based test remains for non-root CI.
+- **Needs the user's eye:** `docs/12` §3.2 / §4.4 should be amended to match
+  (sections; manifest-held shutdown marker; `sessions/` meaning). Not edited
+  unilaterally — same handling as DECISION-017/018.
+

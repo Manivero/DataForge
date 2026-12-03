@@ -46,6 +46,11 @@ dataforge-common = { path = "common" }
 dataforge-data-model = { path = "core/data-model" }
 dataforge-command-log = { path = "core/command-log" }
 dataforge-storage = { path = "core/storage" }
+dataforge-settings = { path = "infrastructure/settings" }
+dataforge-project-service = { path = "services/project-service" }
+dataforge-workspace-service = { path = "services/workspace-service" }
+dataforge-project-system = { path = "app/project-system" }
+dataforge-workspace-manager = { path = "app/workspace-manager" }
 
 uuid = { version = "1", features = ["v7", "v5", "v4", "serde"] }
 blake3 = "1"

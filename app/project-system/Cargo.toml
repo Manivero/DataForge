@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-project-system"
-description = "Project Bundle lifecycle owner."
+description = "Application-layer Project System: one live Project handle per Bundle across the whole application. See docs/02_ARCHITECTURE.md §19."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,15 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_project_system"
+
+[dependencies]
+dataforge-project-service = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

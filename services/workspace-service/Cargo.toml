@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-workspace-service"
-description = "Workspace lifecycle, Session restore."
+description = "Workspace lifecycle: identity, project references, Session state checkpoints, crash detection. See docs/02_ARCHITECTURE.md §20/§39, docs/12_PROJECT_SYSTEM.md §4."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,18 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_workspace_service"
+
+[dependencies]
+dataforge-common = { workspace = true }
+dataforge-data-model = { workspace = true }
+dataforge-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

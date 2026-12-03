@@ -118,6 +118,9 @@ actually resolving it, not by editing the priority down.
 - **Priority:** Medium. **Owner:** whoever does the Windows compatibility
   pass. **Target phase:** Phase 1 (MVP) exit.
 
+- **Update (Milestone 6c, DECISION-019):** the durable-write path now lives in
+  exactly one place (`sealed::write_atomically`), so fixing directory fsync
+  there fixes Documents, Snapshot records and Workspace state together.
 ---
 
 ### TECH-DEBT-006: `ContentStore::stage` is buffer-based, not streaming
@@ -133,17 +136,31 @@ actually resolving it, not by editing the priority down.
 
 ---
 
-### TECH-DEBT-007: One commit = one Document = one Snapshot
-- **Created:** Milestone 3
-- **Reason:** See `SnapshotRecord`'s module doc. Building atomic
-  multi-Document commits without a real multi-Document caller risked
-  guessing the wrong batching API.
-- **Impact:** CORE-INVARIANT-024 holds trivially today (every Snapshot has
+### TECH-DEBT-007: One commit = one Document = one Snapshot — **RESOLVED (Milestone 6a)**
+- **Created:** Milestone 3. **Resolved:** Milestone 6a.
+- **Original reason:** Building atomic multi-Document commits without a real
+  multi-Document caller risked guessing the wrong batching API.
+- **Original impact:** CORE-INVARIANT-024 held trivially (every Snapshot had
   exactly one Document), not because multi-Document atomicity was proven.
-- **Priority:** High before Project System (Milestone 6). **Removal
-  strategy:** change `commit` to accept `Vec<StagedDocument>` — the
-  temp-then-rename-then-log sequence generalizes directly.
-  **Target phase:** Milestone 6.
+- **Resolution:** `DocumentStore::commit_snapshot(SnapshotContents, expected_parent)`
+  commits any number of newly staged Documents *plus* already-committed
+  Documents carried over by id (structural sharing between Snapshots) as one
+  Snapshot. The old single-Document `commit` is now a thin wrapper over it
+  (one durable commit path, CORE-INVARIANT-011). `DocumentStore::read_snapshot`
+  was added so a caller can enumerate a Snapshot's Documents. Atomicity is now
+  *proven*, not trivial: fault-injection tests fail the Command Log at the
+  `prepare` step and at the `committed` marker (the exact crash window, with
+  Documents and Snapshot record already on disk) and assert no visible
+  Snapshot, an unmoved in-memory HEAD, orphan files that stay invisible
+  across a restart, and recovery on the next commit; validation failures are
+  shown to write nothing at all. See DECISION-016. Two mutation checks
+  (HEAD advanced before the marker; carried-over existence check removed)
+  were confirmed to be caught by those tests.
+- **Left over (not this debt):** each new Document is fsynced individually
+  (N fsyncs for N Documents). Correct, but a batched-fsync optimization is
+  worth revisiting if `docs/15_PERFORMANCE.md`'s atomic-commit budget
+  (< 50 ms typical) is missed by multi-Document Project saves — measure
+  first (no benchmark exists yet).
 
 ---
 
@@ -156,3 +173,125 @@ derive regardless. The new workspace-wide `disallowed_types` clippy lint
 (bans `HashMap`/`HashSet`) closes the other realistic source of
 non-determinism with tooling, not just convention. Genuinely remaining:
 Unicode NFC normalization. Downgraded from High to Medium priority.
+
+---
+
+### TECH-DEBT-008: `Project::open` verifies every Document eagerly
+
+- **Created:** Milestone 6b
+- **Reason:** The entity index is derived from Snapshot membership
+  (DECISION-018), so open reads and digest-verifies every Document the HEAD
+  Snapshot references (O(n) reads and hashes). PRJ-LAW-034 wants open to work
+  from the manifest without loading everything.
+- **Impact:** Open latency grows with entity count. Fine for the skeleton and
+  small projects; unmeasured against the (implicit, `15` §23) Project-open
+  budget. `Project::history` is likewise an unbounded walk.
+- **Priority:** Medium
+- **Removal Strategy:** Measure first. Then add a structural verify mode
+  (existence + manifest only) with full verification on demand, and a
+  *derived, deletable* index cache stored outside the Bundle
+  (PRJ-LAW-019/021) so it can never become a second source of truth.
+- **Target Phase:** After M006d, before Beta-scale projects.
+
+---
+
+### TECH-DEBT-009: No writer exclusion on a Bundle
+
+- **Created:** Milestone 6b
+- **Reason:** `LocalDocumentStore` detects conflicts against *its own*
+  in-memory HEAD, rebuilt from the log at open. Two `Project` handles on one
+  Bundle (two windows, two app instances) each track HEAD independently and
+  both succeed, **forking the history** recorded in the shared Command Log.
+  `12` §8 defers multi-writer; PRJ-LAW-020 requires read-only access to stay
+  possible alongside one writer.
+- **Impact:** Single-user desktop makes this unlikely, but two app instances on
+  one Bundle is realistic. The failure is silent history divergence.
+- **Priority:** Medium (High if multiple Renderer windows ever get separate
+  handles instead of sharing the Main Process's).
+- **Removal Strategy:** (1) **Requirement on M006d:** the Kernel holds exactly
+  one `Project` handle per Bundle and hands out access to it — this closes the
+  in-process case. (2) Cross-process: an OS advisory file lock taken when a
+  handle opens for writing, released on drop (OS locks vanish with the
+  process, avoiding stale-PID-file logic); read-only handles do not lock.
+- **Target Phase:** (1) M006d; (2) before any release that can run two
+  instances.
+
+- **Update (Milestone 6c):** the same gap applies to Workspaces. A second *live*
+  instance opening one Workspace is indistinguishable from a crash (the
+  shutdown marker reads `InProgress`) and would report
+  `PreviousSession::Crashed`. An OS advisory lock would fix both: lock held ⇒
+  another live instance; lock free but marker `InProgress` ⇒ genuine crash.
+  **Requirement on M006d:** one handle per Workspace as well as per Bundle.
+---
+
+### TECH-DEBT-010: Document envelope does not bind its own `DocumentId`
+
+- **Created:** Milestone 6b (found while designing integrity checks)
+- **Reason:** `DocumentEnvelope` carries `{schema_version, content_digest,
+  payload}` but not the Document's id, and `SnapshotRecord` lists ids without
+  digests. Renaming or swapping two Document files therefore passes every Core
+  check — each file is internally valid. Project `open` cannot detect it
+  either (the index is derived from the Documents' own contents, so it stays
+  self-consistent). Only a read *after* open notices, via the entity-identity
+  check in `read_entity` (covered by a test).
+- **Impact:** Accidental misfiling (bad restore/copy) can silently present the
+  wrong content. This is **not** a defence against a malicious filesystem
+  writer — the digest is recomputable; tamper-evidence there needs the
+  signing in `14` §10.
+- **Priority:** Medium
+- **Removal Strategy:** Preferred: make `SnapshotRecord` store
+  `(DocumentId, content_digest)` pairs and verify on read, binding content to
+  the Snapshot (a Merkle-style root; also detects substitution). Requires a
+  Core schema bump with migration and golden fixtures (`08` §4.2).
+  Alternative: put the id in the envelope and verify it.
+- **Target Phase:** Before Plugin/Marketplace work depends on Bundle integrity.
+
+---
+
+### TECH-DEBT-011: `FaultyLog`/`FlakyLog` test double is duplicated
+
+- **Created:** Milestone 6b
+- **Reason:** The same fault-injecting `CommandLog` wrapper now exists in
+  `core/storage` tests and `services/project-service` tests (test-only code is
+  not exported across crates).
+- **Impact:** Minor; two copies to keep in sync with the trait.
+- **Priority:** Low
+- **Removal Strategy:** Extract into a `dataforge-test-support` dev-only crate
+  when a third crate needs it (rule of three).
+- **Target Phase:** Opportunistic.
+
+---
+
+### TECH-DEBT-012: Core `io_err` discards the `io::ErrorKind`; services re-implemented it
+
+- **Created:** Milestone 6c
+- **Reason:** `dataforge-storage`'s private `io_err` maps every I/O failure to
+  `StorageError::Io { reason: <context> }`, losing whether it was permission
+  denied, out of space, etc. `project-service` and `workspace-service` each wrote
+  their own kind-preserving mapping (`NotFound` / `PermissionDenied` / `Io` with
+  the kind name — never the OS path text).
+- **Impact:** Two copies of a small mapping that should agree; errors raised
+  inside the Core are less diagnosable than the same failure raised by a service.
+- **Priority:** Low
+- **Removal Strategy:** Promote the kind-preserving mapping into the Core (a
+  public helper next to `StorageError`) and delete the copies; adjust any Core
+  test that asserts on the current reason strings.
+- **Target Phase:** Opportunistic; before the Kernel (M006d) adds a third copy.
+
+---
+
+### TECH-DEBT-013: Section size is unbounded
+
+- **Created:** Milestone 6c
+- **Reason:** `Workspace::checkpoint` accepts any `serde_json::Value`, and
+  `open` reads every section into memory. `05 §6` asks that externally supplied
+  data be size-validated *before* parsing; a buggy or hostile writer could make
+  a section huge, and a hand-edited Workspace folder could plant one.
+- **Impact:** Memory growth and slow opens from interface state, which should
+  never be able to hurt startup. Not data loss.
+- **Priority:** Low (single-user desktop; the writer is our own UI).
+- **Removal Strategy:** Enforce a per-section byte cap on write, and refuse to
+  read files above a cap at restore (reporting `SectionUnreadable`), with the
+  limits as named constants.
+- **Target Phase:** With the first UI section writer.
+

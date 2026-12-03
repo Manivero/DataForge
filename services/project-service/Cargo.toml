@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-project-service"
-description = "Project lifecycle, export/import, snapshots."
+description = "Project lifecycle over the Core Document/Snapshot primitives: create, open, validate (Manifest integrity), save (atomic multi-entity), history. See docs/02_ARCHITECTURE.md §8/§19, docs/12_PROJECT_SYSTEM.md."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,20 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_project_service"
+
+[dependencies]
+dataforge-common = { workspace = true }
+dataforge-data-model = { workspace = true }
+dataforge-command-log = { workspace = true }
+dataforge-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

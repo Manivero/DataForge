@@ -6,12 +6,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dataforge_command_log::CommandLog;
 use dataforge_common::{ContentDigest, UtcTimestamp};
-use dataforge_data_model::error::{IntegrityViolation, StorageError};
+use dataforge_data_model::error::{IntegrityViolation, StorageError, ValidationError};
 use dataforge_data_model::{CommandId, CoreError, DocumentId, SnapshotId};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-use crate::io_util::{fsync_dir_best_effort, io_err};
+use crate::io_util::io_err;
+use crate::sealed::{self, SealedFile};
 use crate::snapshot::SnapshotRecord;
 
 /// A Document draft, not yet committed.
@@ -53,6 +53,60 @@ pub struct CommitReceipt {
     pub committed_at: UtcTimestamp,
 }
 
+/// What a new Snapshot should contain: Documents staged for this commit,
+/// plus Documents already committed to this store that the new Snapshot
+/// keeps referencing unchanged.
+///
+/// This is how a multi-Document entity (a Project: manifest, workflows,
+/// annotations, ...) is committed atomically (`docs/05_CORE_ENGINE.md`
+/// CORE-INVARIANT-024) *and* how an edit to one of its Documents avoids
+/// re-committing — and re-identifying — all the others: unchanged Documents
+/// are carried over by id and structurally shared between Snapshots, the
+/// way unchanged files are shared between Git trees.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SnapshotContents {
+    /// Newly staged Documents; each is minted a fresh [`DocumentId`] at commit.
+    pub new_documents: Vec<StagedDocument>,
+    /// Existing Documents to keep referencing, unchanged.
+    pub carried_over: Vec<DocumentId>,
+}
+
+impl SnapshotContents {
+    /// Empty contents (not committable until something is added).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a newly staged Document (builder-style).
+    #[must_use]
+    pub fn with_new_document(mut self, draft: StagedDocument) -> Self {
+        self.new_documents.push(draft);
+        self
+    }
+
+    /// Carries an already-committed Document into the new Snapshot
+    /// unchanged (builder-style).
+    #[must_use]
+    pub fn with_carried_over(mut self, id: DocumentId) -> Self {
+        self.carried_over.push(id);
+        self
+    }
+}
+
+/// The outcome of [`DocumentStore::commit_snapshot`]: the normative
+/// [`CommitReceipt`], plus the identities minted for the newly staged
+/// Documents (which the caller needs in order to read them back).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SnapshotCommit {
+    /// The durable commit receipt.
+    pub receipt: CommitReceipt,
+    /// Ids minted for [`SnapshotContents::new_documents`], in the same order.
+    pub new_document_ids: Vec<DocumentId>,
+}
+
 /// Content-addressed, schema-versioned, write-ahead-committed Document
 /// storage.
 ///
@@ -82,6 +136,44 @@ pub trait DocumentStore: Send + Sync {
         expected_parent: Option<SnapshotId>,
     ) -> Result<CommitReceipt, CoreError>;
 
+    /// Atomically commits **one** new Snapshot that references every
+    /// Document in `contents`: the newly staged ones (each minted a fresh
+    /// [`DocumentId`]) and the carried-over ones (already committed here).
+    ///
+    /// All-or-nothing from the Snapshot's point of view
+    /// (`docs/05_CORE_ENGINE.md` CORE-INVARIANT-024): every new Document is
+    /// durably written *before* the Snapshot that references it, and the
+    /// Snapshot only becomes visible once the Command Log's `committed`
+    /// marker lands. A failure at any earlier point leaves, at worst,
+    /// unreferenced orphan files, never a visible Snapshot with a missing
+    /// Document.
+    ///
+    /// The Snapshot's `document_ids` lists the carried-over Documents first
+    /// (in the order given), then the new ones (in the order given).
+    ///
+    /// # Errors
+    /// - [`CoreError::Validation`] if `contents` is empty, carries the same
+    ///   Document over twice, or carries over a Document that does not exist
+    ///   in this store. Checked before anything is written, so a rejected
+    ///   commit leaves no files behind.
+    /// - [`CoreError::Conflict`] if `expected_parent` is not the current HEAD.
+    /// - Typed I/O failures as [`CoreError::Storage`].
+    async fn commit_snapshot(
+        &self,
+        contents: SnapshotContents,
+        expected_parent: Option<SnapshotId>,
+    ) -> Result<SnapshotCommit, CoreError>;
+
+    /// Reads the [`SnapshotRecord`] for `id` — the set of Documents it
+    /// references and its parent link — so a caller can open a Snapshot and
+    /// enumerate its contents.
+    ///
+    /// # Errors
+    /// - [`CoreError::Storage`] (`NotFound`) if no such Snapshot exists.
+    /// - [`CoreError::Integrity`] if the record is unparseable or its
+    ///   recorded id does not match the id it was stored under.
+    async fn read_snapshot(&self, id: SnapshotId) -> Result<SnapshotRecord, CoreError>;
+
     /// Opens a Document already known to have failed an integrity check,
     /// bypassing verification, so it can still be inspected. Never
     /// auto-repairs.
@@ -99,13 +191,6 @@ pub trait DocumentStore: Send + Sync {
     /// The Snapshot this store's next `commit` will treat as its parent.
     /// `None` if nothing has been committed yet.
     async fn current_snapshot(&self) -> Option<SnapshotId>;
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct DocumentEnvelope {
-    schema_version: u32,
-    content_digest: ContentDigest,
-    payload: serde_json::Value,
 }
 
 /// A [`DocumentStore`] backed by the local filesystem, with every commit's
@@ -152,10 +237,12 @@ impl LocalDocumentStore {
         command_log: &Arc<dyn CommandLog>,
     ) -> Result<Option<SnapshotId>, CoreError> {
         let committed = command_log.read_committed().await?;
-        let last_document_commit = committed
-            .iter()
-            .rev()
-            .find(|e| e.intent.get("kind").and_then(|k| k.as_str()) == Some("document_committed"));
+        let last_document_commit = committed.iter().rev().find(|e| {
+            e.intent
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .is_some_and(|kind| kind == "snapshot_committed" || kind == "document_committed")
+        });
         let Some(entry) = last_document_commit else {
             return Ok(None);
         };
@@ -182,65 +269,13 @@ impl LocalDocumentStore {
     fn snapshot_path(&self, id: SnapshotId) -> PathBuf {
         self.root.join("snapshots").join(format!("{id}.snapshot"))
     }
-
-    async fn write_atomically(&self, final_path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-        let temp_path = final_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        {
-            let mut file = tokio::fs::File::create(&temp_path)
-                .await
-                .map_err(|e| io_err("creating temp file", &e))?;
-            file.write_all(bytes)
-                .await
-                .map_err(|e| io_err("writing temp file", &e))?;
-            file.sync_data()
-                .await
-                .map_err(|e| io_err("fsyncing temp file", &e))?;
-        }
-        tokio::fs::rename(&temp_path, final_path)
-            .await
-            .map_err(|e| io_err("publishing file (rename)", &e))?;
-        if let Some(parent) = final_path.parent() {
-            fsync_dir_best_effort(parent).await;
-        }
-        Ok(())
-    }
-
-    async fn read_envelope(&self, path: &Path) -> Result<DocumentEnvelope, CoreError> {
-        let bytes = tokio::fs::read(path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                StorageError::NotFound {
-                    resource: path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                }
-                .into()
-            } else {
-                io_err("reading document", &e)
-            }
-        })?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            IntegrityViolation::new(format!("document envelope is not valid JSON: {e}")).into()
-        })
-    }
 }
 
 #[async_trait]
 impl DocumentStore for LocalDocumentStore {
     async fn read(&self, id: DocumentId) -> Result<VerifiedDocument, CoreError> {
-        let envelope = self.read_envelope(&self.document_path(id)).await?;
-        let canonical = serde_json::to_vec(&envelope.payload)
-            .map_err(|e| io_err("re-serializing payload", &e))?;
-        let actual_digest = ContentDigest::of(&canonical);
-        if actual_digest != envelope.content_digest {
-            return Err(IntegrityViolation::new(
-                "document content does not match its recorded digest",
-            )
-            .with_entity(id.to_string())
-            .with_expected_digest(envelope.content_digest.to_hex())
-            .with_actual_digest(actual_digest.to_hex())
-            .into());
-        }
+        let envelope = sealed::read_file(&self.document_path(id)).await?;
+        envelope.verify(&id.to_string())?;
         Ok(VerifiedDocument {
             id,
             schema_version: envelope.schema_version,
@@ -255,6 +290,40 @@ impl DocumentStore for LocalDocumentStore {
         draft: StagedDocument,
         expected_parent: Option<SnapshotId>,
     ) -> Result<CommitReceipt, CoreError> {
+        // One durable commit path (CORE-INVARIANT-011): a single-Document
+        // commit is a Snapshot with exactly one new Document.
+        let committed = self
+            .commit_snapshot(
+                SnapshotContents::new().with_new_document(draft),
+                expected_parent,
+            )
+            .await?;
+        Ok(committed.receipt)
+    }
+
+    async fn commit_snapshot(
+        &self,
+        contents: SnapshotContents,
+        expected_parent: Option<SnapshotId>,
+    ) -> Result<SnapshotCommit, CoreError> {
+        // Step 1 (docs/05_CORE_ENGINE.md §4): validate preconditions. Pure
+        // and side-effect-free, so a rejection leaves nothing on disk.
+        if contents.new_documents.is_empty() && contents.carried_over.is_empty() {
+            return Err(CoreError::Validation(
+                ValidationError::new("a Snapshot must reference at least one Document")
+                    .with_field("contents"),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &contents.carried_over {
+            if !seen.insert(*id) {
+                return Err(CoreError::Validation(
+                    ValidationError::new(format!("Document {id} is carried over more than once"))
+                        .with_field("carried_over"),
+                ));
+            }
+        }
+
         let mut head = self.head.lock().await;
         if *head != expected_parent {
             return Err(dataforge_data_model::error::Conflict::new(
@@ -264,52 +333,97 @@ impl DocumentStore for LocalDocumentStore {
             .into());
         }
 
-        let document_id = DocumentId::new();
-        let canonical_payload = serde_json::to_vec(&draft.payload)
-            .map_err(|e| io_err("serializing document payload", &e))?;
-        let content_digest = ContentDigest::of(&canonical_payload);
+        // Carried-over Documents must already exist, so the Snapshot never
+        // references a missing Document (CORE-INVARIANT-001). Existence is
+        // checked here; full digest verification happens on `read`.
+        for id in &contents.carried_over {
+            let exists = tokio::fs::try_exists(self.document_path(*id))
+                .await
+                .map_err(|e| io_err("checking a carried-over Document", &e))?;
+            if !exists {
+                return Err(CoreError::Validation(
+                    ValidationError::new(format!(
+                        "carried-over Document {id} does not exist in this store"
+                    ))
+                    .with_field("carried_over"),
+                ));
+            }
+        }
 
-        let envelope = DocumentEnvelope {
-            schema_version: draft.schema_version,
-            content_digest,
-            payload: draft.payload,
-        };
-        let envelope_bytes = serde_json::to_vec(&envelope)
-            .map_err(|e| io_err("serializing document envelope", &e))?;
-        self.write_atomically(&self.document_path(document_id), &envelope_bytes)
-            .await?;
+        // Steps 2-3: write every new Document (temp + fsync + atomic rename)
+        // *before* the Snapshot that references them. A crash from here until
+        // the commit marker below leaves only unreferenced orphan files.
+        let mut new_document_ids = Vec::with_capacity(contents.new_documents.len());
+        for draft in contents.new_documents {
+            let document_id = DocumentId::new();
+            let envelope = SealedFile::seal(draft.schema_version, draft.payload)?;
+            sealed::write_atomically(&self.document_path(document_id), &envelope.to_bytes()?)
+                .await?;
+            new_document_ids.push(document_id);
+        }
 
         let snapshot_id = SnapshotId::new();
+        let mut document_ids = contents.carried_over.clone();
+        document_ids.extend_from_slice(&new_document_ids);
         let snapshot = SnapshotRecord {
             id: snapshot_id,
             parent: *head,
-            document_ids: vec![document_id],
+            document_ids,
             created_at: UtcTimestamp::now(),
         };
         let snapshot_bytes =
-            serde_json::to_vec(&snapshot).map_err(|e| io_err("serializing snapshot", &e))?;
-        self.write_atomically(&self.snapshot_path(snapshot_id), &snapshot_bytes)
-            .await?;
+            serde_json::to_vec(&snapshot).map_err(|e| io_err("serializing snapshot record", &e))?;
+        sealed::write_atomically(&self.snapshot_path(snapshot_id), &snapshot_bytes).await?;
 
+        // Steps 4-5: append and flush the `committed` record; only then is
+        // the Snapshot visible (HEAD is reconstructed from committed log
+        // entries) and success returned to the caller.
         let intent = serde_json::json!({
-            "kind": "document_committed",
-            "document_id": document_id.to_string(),
+            "kind": "snapshot_committed",
             "snapshot_id": snapshot_id.to_string(),
-            "schema_version": envelope.schema_version,
+            "document_ids": new_document_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "carried_over": contents.carried_over.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
         let (command_id, _sequence_number) = self
             .command_log
             .append_prepared(intent, expected_parent)
             .await?;
         self.command_log.mark_committed(command_id).await?;
-
         *head = Some(snapshot_id);
 
-        Ok(CommitReceipt {
-            command_id,
-            snapshot_id,
-            committed_at: UtcTimestamp::now(),
+        Ok(SnapshotCommit {
+            receipt: CommitReceipt {
+                command_id,
+                snapshot_id,
+                committed_at: UtcTimestamp::now(),
+            },
+            new_document_ids,
         })
+    }
+
+    async fn read_snapshot(&self, id: SnapshotId) -> Result<SnapshotRecord, CoreError> {
+        let bytes = match tokio::fs::read(self.snapshot_path(id)).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound {
+                    resource: format!("{id}.snapshot"),
+                }
+                .into());
+            }
+            Err(e) => return Err(io_err("reading a Snapshot record", &e)),
+        };
+        let record: SnapshotRecord = serde_json::from_slice(&bytes).map_err(|e| {
+            CoreError::from(IntegrityViolation::new(format!(
+                "snapshot record is not valid JSON: {e}"
+            )))
+        })?;
+        if record.id != id {
+            return Err(IntegrityViolation::new(
+                "snapshot record id does not match the id it was stored under",
+            )
+            .into());
+        }
+        Ok(record)
     }
 
     async fn open_read_only(
@@ -318,7 +432,7 @@ impl DocumentStore for LocalDocumentStore {
         reason: IntegrityViolation,
     ) -> Result<VerifiedDocument, CoreError> {
         let _ = reason; // accepted for the caller's own diagnostics
-        let envelope = self.read_envelope(&self.document_path(id)).await?;
+        let envelope = sealed::read_file(&self.document_path(id)).await?;
         Ok(VerifiedDocument {
             id,
             schema_version: envelope.schema_version,
@@ -442,7 +556,7 @@ mod tests {
             .unwrap();
         let doc_id = store_only_document_id(&store, receipt.snapshot_id).await;
         let path = store.document_path(doc_id);
-        let mut envelope: DocumentEnvelope =
+        let mut envelope: SealedFile =
             serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
         envelope.payload = serde_json::json!({"n": 999});
         tokio::fs::write(&path, serde_json::to_vec(&envelope).unwrap())
@@ -476,5 +590,389 @@ mod tests {
             result,
             Err(CoreError::Storage(StorageError::NotFound { .. }))
         ));
+    }
+
+    // ---------------------------------------------------------------
+    // Multi-Document atomic commits (resolves TECH-DEBT-007)
+    // ---------------------------------------------------------------
+
+    fn documents_dir(store: &LocalDocumentStore) -> std::path::PathBuf {
+        store
+            .document_path(DocumentId::new())
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn count_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn commit_snapshot_with_several_new_documents_is_readable_and_ordered() {
+        let (_dir, store) = open_temp().await;
+        let contents = SnapshotContents::new()
+            .with_new_document(draft(serde_json::json!({"n": 1})))
+            .with_new_document(draft(serde_json::json!({"n": 2})))
+            .with_new_document(draft(serde_json::json!({"n": 3})));
+
+        let committed = store.commit_snapshot(contents, None).await.unwrap();
+
+        assert_eq!(committed.new_document_ids.len(), 3);
+        for (i, id) in committed.new_document_ids.iter().enumerate() {
+            let doc = store.read(*id).await.unwrap();
+            assert_eq!(doc.payload, serde_json::json!({"n": i + 1}));
+        }
+        let record = store
+            .read_snapshot(committed.receipt.snapshot_id)
+            .await
+            .unwrap();
+        assert_eq!(record.document_ids, committed.new_document_ids);
+        assert_eq!(record.parent, None);
+        assert_eq!(
+            store.current_snapshot().await,
+            Some(committed.receipt.snapshot_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn carried_over_documents_are_shared_between_snapshots_and_listed_first() {
+        let (_dir, store) = open_temp().await;
+        let first = store
+            .commit_snapshot(
+                SnapshotContents::new()
+                    .with_new_document(draft(serde_json::json!({"name": "manifest"})))
+                    .with_new_document(draft(serde_json::json!({"name": "workflow-v1"}))),
+                None,
+            )
+            .await
+            .unwrap();
+        let (manifest_id, workflow_v1_id) = (first.new_document_ids[0], first.new_document_ids[1]);
+
+        // "Edit" the workflow: keep the manifest as-is, replace the workflow.
+        let second = store
+            .commit_snapshot(
+                SnapshotContents::new()
+                    .with_new_document(draft(serde_json::json!({"name": "workflow-v2"})))
+                    .with_carried_over(manifest_id),
+                Some(first.receipt.snapshot_id),
+            )
+            .await
+            .unwrap();
+        let workflow_v2_id = second.new_document_ids[0];
+
+        let record = store
+            .read_snapshot(second.receipt.snapshot_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            record.document_ids,
+            vec![manifest_id, workflow_v2_id],
+            "carried-over first, then new"
+        );
+        assert_eq!(record.parent, Some(first.receipt.snapshot_id));
+
+        // The carried-over Document kept its identity and content; the
+        // replaced one is still readable too (Documents are immutable).
+        assert_eq!(
+            store.read(manifest_id).await.unwrap().payload,
+            serde_json::json!({"name": "manifest"})
+        );
+        assert_eq!(
+            store.read(workflow_v1_id).await.unwrap().payload,
+            serde_json::json!({"name": "workflow-v1"})
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_contents_are_rejected_without_side_effects() {
+        let (_dir, store) = open_temp().await;
+        let before = count_files(&documents_dir(&store));
+        let result = store.commit_snapshot(SnapshotContents::new(), None).await;
+        assert!(matches!(result, Err(CoreError::Validation(_))));
+        assert_eq!(count_files(&documents_dir(&store)), before);
+        assert_eq!(store.current_snapshot().await, None);
+    }
+
+    #[tokio::test]
+    async fn carrying_the_same_document_over_twice_is_rejected() {
+        let (_dir, store) = open_temp().await;
+        let first = store
+            .commit_snapshot(
+                SnapshotContents::new().with_new_document(draft(serde_json::json!({"n": 1}))),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = first.new_document_ids[0];
+
+        let result = store
+            .commit_snapshot(
+                SnapshotContents::new()
+                    .with_carried_over(id)
+                    .with_carried_over(id),
+                Some(first.receipt.snapshot_id),
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::Validation(_))));
+        assert_eq!(
+            store.current_snapshot().await,
+            Some(first.receipt.snapshot_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn carrying_over_a_nonexistent_document_is_rejected_and_writes_nothing() {
+        let (_dir, store) = open_temp().await;
+        let before = count_files(&documents_dir(&store));
+
+        let result = store
+            .commit_snapshot(
+                SnapshotContents::new()
+                    .with_new_document(draft(serde_json::json!({"would": "be orphaned"})))
+                    .with_carried_over(DocumentId::new()), // never committed anywhere
+                None,
+            )
+            .await;
+
+        assert!(matches!(result, Err(CoreError::Validation(_))));
+        // All-or-nothing on the validation path: the *new* Document must not
+        // have been written either, so there is no orphan to clean up.
+        assert_eq!(count_files(&documents_dir(&store)), before);
+        assert_eq!(store.current_snapshot().await, None);
+    }
+
+    #[tokio::test]
+    async fn stale_parent_conflicts_for_a_multi_document_commit() {
+        let (_dir, store) = open_temp().await;
+        store
+            .commit_snapshot(
+                SnapshotContents::new().with_new_document(draft(serde_json::json!({"n": 1}))),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let stale = store
+            .commit_snapshot(
+                SnapshotContents::new()
+                    .with_new_document(draft(serde_json::json!({"n": 2})))
+                    .with_new_document(draft(serde_json::json!({"n": 3}))),
+                None, // HEAD is no longer None
+            )
+            .await;
+        assert!(matches!(stale, Err(CoreError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn read_snapshot_fails_closed_for_an_unknown_id() {
+        let (_dir, store) = open_temp().await;
+        let result = store.read_snapshot(SnapshotId::new()).await;
+        assert!(matches!(
+            result,
+            Err(CoreError::Storage(StorageError::NotFound { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_snapshot_detects_a_record_stored_under_the_wrong_id() {
+        let (_dir, store) = open_temp().await;
+        let committed = store
+            .commit_snapshot(
+                SnapshotContents::new().with_new_document(draft(serde_json::json!({"n": 1}))),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Copy a genuine record's bytes to the path of a *different* id.
+        let genuine = tokio::fs::read(store.snapshot_path(committed.receipt.snapshot_id))
+            .await
+            .unwrap();
+        let other = SnapshotId::new();
+        tokio::fs::write(store.snapshot_path(other), genuine)
+            .await
+            .unwrap();
+
+        let result = store.read_snapshot(other).await;
+        assert!(matches!(result, Err(CoreError::Integrity(_))));
+    }
+
+    #[tokio::test]
+    async fn read_snapshot_detects_a_corrupt_record() {
+        let (_dir, store) = open_temp().await;
+        let committed = store
+            .commit_snapshot(
+                SnapshotContents::new().with_new_document(draft(serde_json::json!({"n": 1}))),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(
+            store.snapshot_path(committed.receipt.snapshot_id),
+            b"{ not json",
+        )
+        .await
+        .unwrap();
+
+        let result = store.read_snapshot(committed.receipt.snapshot_id).await;
+        assert!(matches!(result, Err(CoreError::Integrity(_))));
+    }
+
+    #[tokio::test]
+    async fn legacy_document_committed_log_entries_still_reconstruct_head() {
+        // Command Log v1 must replay in later versions (CORE-LAW-016): an
+        // entry written by the pre-multi-Document `commit` (kind
+        // "document_committed", singular `document_id`) must still yield HEAD.
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(
+            FileCommandLog::open(dir.path().join("command.log"))
+                .await
+                .unwrap(),
+        );
+        let legacy_snapshot = SnapshotId::new();
+        let (command_id, _) = log
+            .append_prepared(
+                serde_json::json!({
+                    "kind": "document_committed",
+                    "document_id": DocumentId::new().to_string(),
+                    "snapshot_id": legacy_snapshot.to_string(),
+                    "schema_version": 1,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        log.mark_committed(command_id).await.unwrap();
+
+        let store = LocalDocumentStore::open(dir.path().join("storage"), log)
+            .await
+            .unwrap();
+        assert_eq!(store.current_snapshot().await, Some(legacy_snapshot));
+    }
+
+    // ---- fault injection at the commit protocol's two durable log steps ----
+
+    struct FaultyLog {
+        inner: Arc<FileCommandLog>,
+        fail_prepare: std::sync::atomic::AtomicBool,
+        fail_commit: std::sync::atomic::AtomicBool,
+    }
+
+    impl FaultyLog {
+        fn injected() -> CoreError {
+            CoreError::Storage(StorageError::Io {
+                reason: "injected test fault".to_string(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandLog for FaultyLog {
+        async fn append_prepared(
+            &self,
+            intent: serde_json::Value,
+            expected_parent: Option<SnapshotId>,
+        ) -> Result<(CommandId, u64), CoreError> {
+            if self.fail_prepare.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::injected());
+            }
+            self.inner.append_prepared(intent, expected_parent).await
+        }
+
+        async fn mark_committed(&self, command_id: CommandId) -> Result<(), CoreError> {
+            if self.fail_commit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::injected());
+            }
+            self.inner.mark_committed(command_id).await
+        }
+
+        async fn read_committed(
+            &self,
+        ) -> Result<Vec<dataforge_command_log::CommandLogEntry>, CoreError> {
+            self.inner.read_committed().await
+        }
+    }
+
+    async fn open_faulty() -> (tempfile::TempDir, Arc<FaultyLog>, LocalDocumentStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(
+            FileCommandLog::open(dir.path().join("command.log"))
+                .await
+                .unwrap(),
+        );
+        let faulty = Arc::new(FaultyLog {
+            inner,
+            fail_prepare: std::sync::atomic::AtomicBool::new(false),
+            fail_commit: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store = LocalDocumentStore::open(dir.path().join("storage"), faulty.clone())
+            .await
+            .unwrap();
+        (dir, faulty, store)
+    }
+
+    fn two_new_documents() -> SnapshotContents {
+        SnapshotContents::new()
+            .with_new_document(draft(serde_json::json!({"n": 1})))
+            .with_new_document(draft(serde_json::json!({"n": 2})))
+    }
+
+    #[tokio::test]
+    async fn a_failure_at_the_commit_marker_leaves_no_visible_snapshot_and_the_store_recovers() {
+        use std::sync::atomic::Ordering;
+        let (_dir, faulty, store) = open_faulty().await;
+
+        // Crash window: Documents and Snapshot record are durably on disk,
+        // the Command Log entry is prepared, but never marked committed.
+        faulty.fail_commit.store(true, Ordering::SeqCst);
+        let failed = store.commit_snapshot(two_new_documents(), None).await;
+        assert!(failed.is_err());
+
+        assert_eq!(
+            store.current_snapshot().await,
+            None,
+            "in-memory HEAD must not advance"
+        );
+        assert_eq!(
+            count_files(&documents_dir(&store)),
+            2,
+            "the orphaned Document files exist on disk — and are unreferenced"
+        );
+        // A restart must agree: HEAD is reconstructed from *committed* log
+        // entries only, so the orphans stay invisible.
+        let reopened = LocalDocumentStore::open(_dir.path().join("storage"), faulty.clone())
+            .await
+            .unwrap();
+        assert_eq!(reopened.current_snapshot().await, None);
+
+        // The fault was transient: the same store commits fine afterwards,
+        // from the same (unchanged) parent.
+        faulty.fail_commit.store(false, Ordering::SeqCst);
+        let recovered = store
+            .commit_snapshot(two_new_documents(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.current_snapshot().await,
+            Some(recovered.receipt.snapshot_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_at_the_prepare_step_leaves_no_visible_snapshot() {
+        use std::sync::atomic::Ordering;
+        let (_dir, faulty, store) = open_faulty().await;
+
+        faulty.fail_prepare.store(true, Ordering::SeqCst);
+        let failed = store.commit_snapshot(two_new_documents(), None).await;
+        assert!(failed.is_err());
+        assert_eq!(store.current_snapshot().await, None);
+
+        faulty.fail_prepare.store(false, Ordering::SeqCst);
+        let reopened = LocalDocumentStore::open(_dir.path().join("storage"), faulty.clone())
+            .await
+            .unwrap();
+        assert_eq!(reopened.current_snapshot().await, None);
     }
 }

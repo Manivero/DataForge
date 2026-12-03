@@ -1,6 +1,6 @@
 [package]
 name = "dataforge-workspace-manager"
-description = "Workspace/Session lifecycle owner."
+description = "Application-layer Workspace Manager: one live Workspace handle per Workspace root, Workspace settings bridge, crash-recovery summary. See docs/02_ARCHITECTURE.md §20."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,16 @@ authors.workspace = true
 
 [lib]
 name = "dataforge_workspace_manager"
+
+[dependencies]
+dataforge-settings = { workspace = true }
+dataforge-workspace-service = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

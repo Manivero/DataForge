@@ -19,11 +19,13 @@ mod byte_view;
 mod content_store;
 mod document_store;
 mod io_util;
+pub mod sealed;
 mod snapshot;
 
 pub use byte_view::{ByteRange, ByteView};
 pub use content_store::{ContentStore, DataSliceRef, LocalContentStore, StagedSlice};
 pub use document_store::{
-    CommitReceipt, DocumentStore, LocalDocumentStore, StagedDocument, VerifiedDocument,
+    CommitReceipt, DocumentStore, LocalDocumentStore, SnapshotCommit, SnapshotContents,
+    StagedDocument, VerifiedDocument,
 };
 pub use snapshot::SnapshotRecord;

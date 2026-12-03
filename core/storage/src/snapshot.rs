@@ -7,11 +7,12 @@ use dataforge_data_model::{DocumentId, SnapshotId};
 /// Documents and an optional parent Snapshot (`docs/05_CORE_ENGINE.md`
 /// §2.3).
 ///
-/// **Scope note (this milestone):** [`LocalDocumentStore`](crate::LocalDocumentStore)
-/// currently produces exactly one `document_ids` entry per commit — see
-/// `TECH_DEBT.md` TECH-DEBT-007. Atomic multi-Document commits are deferred
-/// to whichever higher-level component first needs them (likely Project
-/// System, Milestone 6).
+/// A Snapshot may reference any number of Documents, committed atomically
+/// via [`DocumentStore::commit_snapshot`](crate::DocumentStore::commit_snapshot)
+/// (`docs/05_CORE_ENGINE.md` CORE-INVARIANT-024). Documents unchanged since
+/// the parent Snapshot are carried over by id rather than re-committed, so
+/// they are structurally shared between Snapshots. `document_ids` lists
+/// carried-over Documents first, then newly committed ones.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotRecord {
     /// This Snapshot's own identity.

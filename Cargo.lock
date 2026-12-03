@@ -257,10 +257,29 @@ version = "0.1.0"
 [[package]]
 name = "dataforge-project-service"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dataforge-command-log",
+ "dataforge-common",
+ "dataforge-data-model",
+ "dataforge-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "dataforge-project-system"
 version = "0.1.0"
+dependencies = [
+ "dataforge-project-service",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "dataforge-sdk"
@@ -311,10 +330,28 @@ version = "0.1.0"
 [[package]]
 name = "dataforge-workspace-manager"
 version = "0.1.0"
+dependencies = [
+ "dataforge-settings",
+ "dataforge-workspace-service",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "dataforge-workspace-service"
 version = "0.1.0"
+dependencies = [
+ "dataforge-common",
+ "dataforge-data-model",
+ "dataforge-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "errno"
